@@ -32,6 +32,7 @@ use std::{
     fs,
     io,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -40,7 +41,52 @@ use witness::{WitnessBundle, WitnessDb};
 const RETH_COMMIT: &str = "70fb52e5fc7e6fb799937005ac294c8fffba5a61";
 const REVMC_COMMIT: &str = "cf68a87f627299a9c49bcc333a8a317c9b312a3d";
 const JIT_WORKERS: usize = 16;
-const COMPILE_GATE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const COMPILE_GATE_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
+
+// ---------------------------------------------------------------------------
+// Measurement-only (never upstreamed): per-program compile timing.
+//
+// revmc already records `compile_duration` and a parse/translate/optimize/codegen
+// breakdown inside `compile_job`, which runs one job on one worker thread -- so
+// each figure is the SINGLE-THREADED compile cost of that one contract, even when
+// several workers run concurrently. The adapter simply never registered the
+// `on_compilation` callback, so the data was discarded. This wires it up.
+//
+//   REVMC_JIT_WORKERS=<n>       override the worker count (1 = uncontended)
+//   REVMC_COMPILE_DUMP=<path>   write one JSON object per compilation to <path>
+// ---------------------------------------------------------------------------
+
+fn jit_workers() -> usize {
+    env::var("REVMC_JIT_WORKERS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(JIT_WORKERS)
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CompileRecord {
+    seq: u64,
+    code_hash: B256,
+    code_len: usize,
+    /// First 16 bytes of the bytecode, hex. Pairing key against DTVM's dump,
+    /// which has no keccak hash available at its compile site.
+    code_prefix: String,
+    success: bool,
+    total_ns: u64,
+    parse_ns: u64,
+    translate_ns: u64,
+    optimize_ns: u64,
+    codegen_ns: u64,
+}
+
+/// code_hash -> (len, first-16-bytes hex). Built before the backend so the
+/// callback can write a complete record the moment a compilation finishes,
+/// instead of buffering until after the gate -- a gate timeout or a kill would
+/// otherwise discard every record.
+type CodeTable = Arc<BTreeMap<B256, (usize, String)>>;
+type CompileSink = Arc<Mutex<fs::File>>;
 
 type TxResult = ExecutionResult<HaltReason>;
 type AnyResult<T> = Result<T, Box<dyn Error>>;
@@ -258,7 +304,29 @@ fn main() -> AnyResult<()> {
         discovery_dbs.push(WitnessDb::from_json(&input)?);
     }
     let full_started = (args.lane == Lane::FullLifecycle).then(Instant::now);
-    let backend = new_backend(programs.len())?;
+    let compile_sink = match env::var("REVMC_COMPILE_DUMP").ok() {
+        Some(path) => {
+            let codes: CodeTable = Arc::new(
+                programs
+                    .iter()
+                    .map(|(h, c)| {
+                        let prefix =
+                            c.iter().take(16).map(|b| format!("{b:02x}")).collect::<String>();
+                        (*h, (c.len(), prefix))
+                    })
+                    .collect(),
+            );
+            let file = fs::File::create(&path)?;
+            eprintln!(
+                "[revmc] compile dump -> {path} ({} programs, {} workers)",
+                programs.len(),
+                jit_workers()
+            );
+            Some((Arc::new(Mutex::new(file)) as CompileSink, codes))
+        }
+        None => None,
+    };
+    let backend = new_backend(programs.len(), compile_sink)?;
     precompile_and_gate(&backend, &programs)?;
     for ((block, reference), db) in prepared.iter().zip(&references).zip(discovery_dbs) {
         let factory = RethEvmFactory::new(backend.clone());
@@ -765,23 +833,56 @@ fn verify_discovery(
     Ok(())
 }
 
-fn new_backend(program_count: usize) -> AnyResult<JitBackend> {
+fn new_backend(
+    program_count: usize,
+    sink: Option<(CompileSink, CodeTable)>,
+) -> AnyResult<JitBackend> {
+    let workers = jit_workers();
     let mut tuning = RuntimeTuning::default();
     tuning.channel_capacity = (program_count + 256).max(4096);
     tuning.event_drain_interval = Duration::from_millis(1);
     tuning.jit_hot_threshold = 0;
     tuning.jit_max_bytecode_len = 0;
     tuning.jit_max_pending_jobs = program_count.max(2048);
-    tuning.jit_worker_count = JIT_WORKERS;
-    tuning.jit_worker_queue_capacity = program_count.div_ceil(JIT_WORKERS).max(64) + 8;
+    tuning.jit_worker_count = workers;
+    tuning.jit_worker_queue_capacity = program_count.div_ceil(workers).max(64) + 8;
     tuning.resident_code_cache_bytes = 0;
     tuning.idle_evict_duration = None;
     tuning.compiler_recycle_threshold = 0;
+    let on_compilation = sink.map(|(file, codes)| {
+        let seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        Arc::new(move |event: revmc::runtime::CompilationEvent| {
+            let n = seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let t = event.timings;
+            let (code_len, code_prefix) = codes
+                .get(&event.code_hash)
+                .cloned()
+                .unwrap_or((0, String::new()));
+            let rec = CompileRecord {
+                seq: n,
+                code_hash: event.code_hash,
+                code_len,
+                code_prefix,
+                success: event.success,
+                total_ns: event.duration.as_nanos() as u64,
+                parse_ns: t.parse.as_nanos() as u64,
+                translate_ns: t.translate.as_nanos() as u64,
+                optimize_ns: t.optimize.as_nanos() as u64,
+                codegen_ns: t.codegen.as_nanos() as u64,
+            };
+            if let (Ok(line), Ok(mut f)) = (serde_json::to_string(&rec), file.lock()) {
+                use std::io::Write as _;
+                let _ = writeln!(f, "{line}");
+                let _ = f.flush();
+            }
+        }) as Arc<dyn Fn(revmc::runtime::CompilationEvent) + Send + Sync>
+    });
     let config = RuntimeConfig {
         enabled: true,
         tuning,
         jit_mode: JitMode::InProcess,
         blocking: false,
+        on_compilation,
         ..RuntimeConfig::default()
     };
     Ok(JitBackend::new(config)?)
@@ -873,7 +974,7 @@ fn check_post_execution_gate(
     Ok(CompileGateReport {
         static_witness_programs: static_program_count,
         resident_programs_after_discovery: before.resident_entries,
-        jit_worker_count: JIT_WORKERS,
+        jit_worker_count: jit_workers(),
         spec_id: "OSAKA".to_string(),
         before_execution: before.into(),
         after_execution: after.into(),
